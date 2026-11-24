@@ -10,6 +10,7 @@ import { tools } from "./tools/index.js";
 import { timingSafeEqual } from "node:crypto";
 import { createOAuthProvider } from "./lib/oauthProvider.js";
 import { startGlucosePolling, syncGlucose, getLastSyncResult } from "./lib/glucoseSync.js";
+import { startPumpPolling, syncPump, getLastPumpResult, kickPumpIfDue } from "./lib/pumpSync.js";
 
 const PORT = process.env.PORT || 3000;
 const MCP_AUTH_TOKEN = process.env.MCP_AUTH_TOKEN;
@@ -159,9 +160,13 @@ app.post("/poll", async (req, res) => {
     return;
   }
 
+  // The same wake-up also starts a pump sync when one is due. It runs in the
+  // background, so a slow Glooko never holds up the glucose poll.
+  const pumpStarted = kickPumpIfDue();
+
   try {
     const result = await syncGlucose();
-    res.json({ success: true, ...result });
+    res.json({ success: true, ...result, pump_sync_started: pumpStarted });
   } catch (err) {
     res.status(502).json({ error: err.message });
   }
@@ -177,6 +182,30 @@ app.get("/poll/status", (req, res) => {
   res.json({ lastSync: getLastSyncResult() });
 });
 
+// Omnipod 5 history from Glooko. Gated like /poll. /pump/poll runs a sync now
+// and waits for it; the first one after setup backfills, so it can take a
+// minute. /pump/status reports counts and field names, never values.
+app.post("/pump/poll", async (req, res) => {
+  if (!pollSecretOk(req)) {
+    res.status(401).json({ error: "Unauthorized" });
+    return;
+  }
+  try {
+    const result = await syncPump();
+    res.json({ success: !result.skipped, ...result });
+  } catch (err) {
+    res.status(502).json({ error: err.message });
+  }
+});
+
+app.get("/pump/status", (req, res) => {
+  if (!pollSecretOk(req)) {
+    res.status(401).json({ error: "Unauthorized" });
+    return;
+  }
+  res.json({ lastSync: getLastPumpResult() });
+});
+
 app.get("/", (req, res) => {
   res.send("davenn-mcp is running. MCP endpoint: POST /mcp");
 });
@@ -184,4 +213,5 @@ app.get("/", (req, res) => {
 app.listen(PORT, () => {
   console.log(`davenn-mcp listening on port ${PORT}`);
   startGlucosePolling();
+  startPumpPolling();
 });
