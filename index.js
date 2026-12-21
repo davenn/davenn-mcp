@@ -9,7 +9,7 @@ import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middlew
 import { tools } from "./tools/index.js";
 import { timingSafeEqual } from "node:crypto";
 import { createOAuthProvider } from "./lib/oauthProvider.js";
-import { startGlucosePolling, syncGlucose, getLastSyncResult } from "./lib/glucoseSync.js";
+import { startGlucosePolling, syncGlucose, getLastSyncResult, readingsSince } from "./lib/glucoseSync.js";
 import { startPumpPolling, syncPump, getLastPumpResult, kickPumpIfDue } from "./lib/pumpSync.js";
 
 const PORT = process.env.PORT || 3000;
@@ -180,6 +180,26 @@ app.get("/poll/status", (req, res) => {
     return;
   }
   res.json({ lastSync: getLastSyncResult() });
+});
+
+// davenn.com pulls from here as well as being pushed to, because its host has
+// answered pushes with a bot-check page for most of a day at a time. `since` is
+// the newest reading it holds; the answer is what this poller has read from
+// Dexcom after that, from memory, so a pull never adds a request to Dexcom.
+app.get("/readings", (req, res) => {
+  if (!pollSecretOk(req)) {
+    res.status(401).json({ error: "Unauthorized" });
+    return;
+  }
+  let since = null;
+  if (req.query.since) {
+    since = new Date(String(req.query.since));
+    if (Number.isNaN(since.getTime())) {
+      res.status(400).json({ error: "since must be an ISO 8601 time." });
+      return;
+    }
+  }
+  res.json({ readings: readingsSince(since) });
 });
 
 // Omnipod 5 history from Glooko. Gated like /poll. /pump/poll runs a sync now
