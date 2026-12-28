@@ -18,7 +18,8 @@ function json(body, status = 200, headers = {}) {
 }
 
 // A tiny Glooko + davenn.com. Returns the fake and its call log.
-function fakeWorld({ signIn = "ok", boluses, expireOnce = false, graph } = {}) {
+function fakeWorld({ signIn = "ok", boluses, expireOnce = false, graph, dayTotals } = {}) {
+  const dayRequests = [];
   const ingests = [];
   const calls = [];
   const cursors = {};
@@ -84,6 +85,11 @@ function fakeWorld({ signIn = "ok", boluses, expireOnce = false, graph } = {}) {
     if (url.pathname === "/api/v2/foods") return json({ error: "nope" }, 404);
     if (url.pathname === "/api/v3/graph/data") {
       assert.equal(url.searchParams.get("patient"), "patient-1");
+      if (url.searchParams.getAll("series[]").includes("totalInsulinPerDay")) {
+        dayRequests.push([url.searchParams.get("startDate"), url.searchParams.get("endDate")]);
+        if (dayTotals === "fail") return json({ error: "no" }, 500);
+        return json({ series: { dailyInsulinTotals: dayTotals ?? {} } });
+      }
       return json(graph ?? {
         series: {
           pumpOp5AutomaticMode: [{ timestamp: "2026-11-23T00:00:00.000Z", endTimestamp: "2026-11-23T10:00:00.000Z" }],
@@ -98,7 +104,7 @@ function fakeWorld({ signIn = "ok", boluses, expireOnce = false, graph } = {}) {
     if (prop) return json({ [prop]: [], lastPage: true, lastUpdatedAt: "2026-11-23T00:00:00.000Z", lastGuid: ZERO });
     throw new Error("unexpected request " + url.pathname);
   };
-  return { ingests, calls, cursors };
+  return { ingests, calls, cursors, dayRequests };
 }
 const ZERO = "00000000-0000-0000-0000-000000000000";
 
@@ -227,4 +233,40 @@ test("paging that stops moving is an error, not a loop", async () => {
   const session = { cookie: "_logbook-web_session=s1", patient: "patient-1" };
   const feed = FEEDS.find((f) => f.key === "normal_boluses");
   await assert.rejects(readFeed(session, feed, { last_updated_at: "2026-11-23T16:00:00.000Z", last_guid: "same" }), /stopped moving/);
+});
+
+// Midday UTC of the day the figure belongs to, as Glooko keys them.
+const DAYS = {
+  1795435200: { basalUnitsPerDay: 18.4, bolusUnitsPerDay: 30.1, totalInsulinPerDay: 48.5 },
+  1795348800: { basalUnitsPerDay: "20.05", bolusUnitsPerDay: 25, totalInsulinPerDay: 45.05 },
+};
+
+test("daily totals are read for the whole lookback once, then the last few days", async () => {
+  const world = fakeWorld({ dayTotals: DAYS });
+  const { syncPump } = await fresh();
+  await syncPump({ now: new Date("2026-11-23T21:00:00.000Z") });
+  assert.equal(world.dayRequests.length, 3); // 90 days, 30 at a time
+  assert.ok(world.dayRequests[0][0].startsWith("2026-08-25"));
+  for (let i = 1; i < 3; i++) {
+    assert.equal(Date.parse(world.dayRequests[i][0]) - Date.parse(world.dayRequests[i - 1][1]), 1);
+  }
+  const rows = world.ingests.flatMap((b) => b.records).filter((r) => r.kind.startsWith("day_"));
+  const basal = rows.find((r) => r.source_id === "glooko:day_basal:2026-11-23");
+  assert.equal(basal.units, 18.4);
+  assert.equal(basal.start_at, "2026-11-23T06:00:00.000Z"); // local midnight, Central
+  assert.equal(rows.find((r) => r.source_id === "glooko:day_basal:2026-11-22").units, 20.05);
+
+  world.dayRequests.length = 0;
+  await syncPump({ now: new Date("2026-11-23T21:30:00.000Z") });
+  assert.equal(world.dayRequests.length, 1);
+  assert.ok(world.dayRequests[0][0].startsWith("2026-11-20"));
+});
+
+test("trouble with daily totals does not fail the sync, and is tried in full again", async () => {
+  const world = fakeWorld({ dayTotals: "fail" });
+  const { syncPump } = await fresh();
+  const r = await syncPump({ now: new Date("2026-11-23T21:00:00.000Z") });
+  assert.match(r.dayTotals.error, /500/);
+  assert.equal(r.modes.intervals, 3);
+  assert.ok(!world.ingests.some((b) => b.cursors?.day_totals));
 });
